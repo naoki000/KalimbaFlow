@@ -1,0 +1,12 @@
+node_modules/
+dist/
+*.log
+# Downloaded by `npm run setup` (pinned + SHA-256 verified)
+public/wasm/vgmstream-cli.js
+public/wasm/vgmstream-cli.wasm
+# Downloaded by `npm run fixtures` (third-party test data, not redistributed)
+tests/fixtures/*
+!tests/fixtures/README.md
+# User CDLC files must never be committed
+*.psarc
+*.wem

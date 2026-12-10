@@ -1,0 +1,28 @@
+{
+  "name": "guitar-cdlc-player",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Browser-only player/practice app for user-supplied Rocksmith 2014 CDLC (.psarc) with NUX MG-300 input.",
+  "license": "MIT",
+  "scripts": {
+    "setup": "node scripts/fetch-vgmstream.mjs && node scripts/make-icons.mjs",
+    "fixtures": "node scripts/fetch-fixtures.mjs",
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "fflate": "^0.8.4",
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/three": "^0.187.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  }
+}

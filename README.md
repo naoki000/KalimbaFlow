@@ -21,9 +21,14 @@
 - マイク音声は端末内で処理され、送信・保存されません。実物のカリンバでの精度は未検証です。
 - デモ、MIDI読み込み、合成波による音程検出、練習モードの採点、調律表示をChromiumで確認済みです。
 
-## Guitar Flow
+## ギター版（Guitar CDLC Player）
 
-[ギター版](https://naoki000.github.io/KalimbaFlow/guitar/) (`guitar/index.html`)：標準調弦6弦・22フレット対応の単音MIDI練習ゲーム。弦とフレット番号を表示し、運指ポジションを選択できます。6弦チューナー付き。マイクは音程を判定し、同じ音を別の弦で弾いても正解です。和音の同時認識は未対応。エレキはクリーントーン推奨。JavaScriptの構文と開放弦6音の合成波による音程検出を確認済み。実機・ブラウザでの全体動作は未検証です。
+[ギター版](https://naoki000.github.io/KalimbaFlow/guitar/)（`guitar/`）は、自分で用意した Rocksmith 2014 の CDLC（`.psarc`）をブラウザだけで取り込んで、再生・譜面表示（Highway / TAB / Hybrid）・演奏判定ができる練習アプリです。NUX MG-300（USB）または iPad 内蔵マイクで判定します。CDLC や音声は端末外に送信しません。
+
+- ソースは `guitar-cdlc-player/`、ビルド済みの公開ファイルは `guitar/` です（`guitar-cdlc-player` で `npm ci && npm run setup && npm run build` を実行すると `guitar/` が生成されます）
+- 使い方・制約事項は [guitar-cdlc-player/README.md](guitar-cdlc-player/README.md)、進捗と検証結果は [guitar-cdlc-player/docs/PROGRESS.md](guitar-cdlc-player/docs/PROGRESS.md) を参照してください
+- カリンバとは保存データ（IndexedDB `guitar-cdlc-player`・localStorage `gcp.*`）もキャッシュも分けています
+- iPad 実機での動作は未検証です
 
 ## カリンバのお手本音
 
