@@ -6,7 +6,7 @@ import { STRING_COLORS, VERDICT_COLORS, chordLabel, lowerBound, lowerBoundBy } f
 const FW = 1; // fret width (world units)
 const MAX_FRET = 24;
 const FAR = 70;
-const LOOKAHEAD = 4; // seconds visible ahead at noteSpeed 1
+const LOOKAHEAD = 3; // seconds visible ahead at noteSpeed 1 (longer = far notes bunch up)
 const GAP = 0.42;
 const BASE = 0.5;
 const INLAYS = [3, 5, 7, 9, 12, 15, 17, 19, 21, 24];
@@ -150,7 +150,7 @@ export class HighwayRenderer {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
     this.scene.background = backdropTexture();
-    this.scene.fog = new THREE.Fog('#0c1022', 26, FAR - 4);
+    this.scene.fog = new THREE.Fog('#0c1022', 22, 44);
     this.scene.add(new THREE.AmbientLight('#ffffff', 1.4));
     const dir = new THREE.DirectionalLight('#ffffff', 1.6);
     dir.position.set(2, 8, 8);
@@ -334,7 +334,7 @@ export class HighwayRenderer {
   draw(now: number): void {
     const chart = this.chart;
     const pnow = performance.now();
-    const speed = 10 * this.opts.noteSpeed;
+    const speed = 12 * this.opts.noteSpeed;
     const ahead = LOOKAHEAD / this.opts.noteSpeed;
     const zOf = (t: number) => -(t - now) * speed;
     for (const p of [this.gems, this.stems, this.marks, this.tails, this.labels, this.glows, this.frames, this.beatLines]) p.begin();
@@ -362,9 +362,18 @@ export class HighwayRenderer {
       const sc = inAnchor ? 0.42 : 0.3;
       sp.scale.set(sc * (t.userData.aspect as number), sc, 1);
     });
-    const tx = (x0 + x1) / 2;
+    // Frame the anchor plus every fret used in the next 1.5 s (auto-fit the visible fret range).
+    let fLo = aFret, fHi = aFret + aWidth - 1;
+    for (let i = lowerBound(chart.events, now); i < chart.events.length && chart.events[i].time < now + 1.5; i++) {
+      for (const g of chart.events[i].gems) {
+        if (g.fret <= 0) continue;
+        fLo = Math.min(fLo, g.fret);
+        fHi = Math.max(fHi, g.fret);
+      }
+    }
+    const tx = ((fLo - 1 + fHi) / 2) * FW;
     this.camX += (tx - this.camX) * 0.05;
-    this.camW += (aWidth - this.camW) * 0.05;
+    this.camW += (Math.max(4, fHi - fLo + 1) - this.camW) * 0.05;
     const dist = 7.2 + this.camW * 0.35;
     this.camera.position.set(this.camX, 4.2 + this.camW * 0.1, dist);
     this.camera.lookAt(this.camX, 2.0, -12);

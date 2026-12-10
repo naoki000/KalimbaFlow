@@ -6,13 +6,13 @@ import { openSongArchive, addHistory } from '../library/library';
 import type { SongRecord } from '../storage/db';
 import type { Psarc } from '../cdlc/psarc';
 import type { Sng } from '../cdlc/sng';
-import { buildChart, readSongSng } from '../cdlc/loader';
-import { decodeWem } from '../workers/decode';
+import { buildChart, readSongSng, toEStandardShift, transposeChart } from '../cdlc/loader';
+import { decodeWem, shiftInWorker, type DecodedAudio } from '../workers/decode';
 import { SongPlayer } from '../player/songPlayer';
 import { SongReference } from '../audio/bleed';
 import { Metronome, click } from '../player/metronome';
 import { audioContext, unlockAudio } from '../audio/context';
-import { audioInput } from '../audio/input';
+import { audioInput, type InputFrame } from '../audio/input';
 import { InputPipeline } from '../audio/pipeline';
 import { Judge, type NoteResult } from '../engine/judge';
 import { ScoreKeeper, accuracy } from '../engine/score';
@@ -20,9 +20,12 @@ import { TabRenderer } from '../renderer/tab';
 import { HighwayRenderer } from '../renderer/highway';
 import { drawChordDiagram } from '../renderer/chordDiagram';
 import { chordLabel, lowerBound, lowerBoundBy } from '../renderer/theme';
-import { tuningName } from '../audio/notes';
+import { centsBetween, freqToMidi, noteName, tuningName } from '../audio/notes';
+import { toDb } from '../audio/dsp';
 import type { ArrangementInfo, PlayChart, PlayEvent } from '../types/song';
-import { ensureInput, inputMonitor } from './inputMonitor';
+import { ensureInput, inputMonitor, modeLabel } from './inputMonitor';
+import { miniTuner } from './miniTuner';
+import type { InputMode } from '../settings/settings';
 import { showResults } from './results';
 import { WakeLock } from './wakeLock';
 
@@ -47,6 +50,15 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   let loaded = false;
   let arr: ArrangementInfo = song.arrangements.find((a) => a.id === arrangementId) ?? song.arrangements[0];
   let difficulty = 100;
+  /** Semitones the song audio is shifted by (0 = original). */
+  let transpose = 0;
+  let originalAudio: DecodedAudio | null = null;
+  let lastFrame: InputFrame | null = null;
+  let lastResult: NoteResult | null = null;
+  let lastMiss: NoteResult | null = null;
+  let falseTest: { until: number; hits: number } | null = null;
+  let falseTestResult: number | null = null;
+  let tunerWidget: { el: HTMLElement; destroy(): void } | null = null;
   const loop = { a: null as number | null, b: null as number | null };
   let waiting: PlayEvent | null = null;
   let resultsShown = false;
@@ -64,8 +76,10 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   const hwPane = h('div', { class: 'pane' }, hwCanvas);
   const tabPane = h('div', { class: 'pane tabpane' }, tabCanvas);
   const splitter = h('div', { class: 'splitter' });
-  const diag = h('canvas', { class: 'diagram', width: 340, height: 420 });
-  const diagNext = h('canvas', { class: 'diagram next', width: 220, height: 260 });
+  const diag = h('canvas', { class: 'cd-cur' });
+  const diagNext = h('canvas', { class: 'cd-next' });
+  const diagrams = h('div', { class: 'diagrams' }, diagNext, diag);
+  const debugPanel = h('div', { class: 'debugpanel', style: 'display:none' });
   const sectionLabel = h('div', { class: 'section' }, '');
   const hudTl = h('div', { class: 'hud-tl' }, h('div', { class: 'title' }, song.title), h('div', { class: 'artist' }, `${song.artist} · ${arr.name}`), sectionLabel);
   const hudAcc = h('div', { class: 'acc' }, '');
@@ -81,7 +95,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   const pauseHost = h('div', { class: 'pause', style: 'display:none' });
   const pill = h('div', { class: 'hud-input' }, monitor.el);
   if (settings.get().inputMode === 'none') pill.style.display = 'none';
-  const stage = h('div', { class: 'stage' }, hwPane, splitter, tabPane, diag, diagNext, hudTl, hudTr, pill, chordNow, banner, progress, overlay, pauseHost);
+  const stage = h('div', { class: 'stage' }, hwPane, splitter, tabPane, diagrams, hudTl, hudTr, pill, chordNow, banner, debugPanel, progress, overlay, pauseHost);
   root.append(h('div', { class: 'player game' }, stage));
 
   // ---------- layout ----------
@@ -171,7 +185,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       sng = await readSongSng(psarc, song, a);
       sngCache.set(a.id, sng);
     }
-    chart = buildChart(sng, a, pct);
+    chart = transposeChart(buildChart(sng, a, pct), transpose);
     const s = settings.get();
     if (!tab) tab = new TabRenderer(tabCanvas, chart, { zoom: s.tabZoom, paged: s.tabPaged, leftHanded: s.leftHanded });
     else tab.setChart(chart);
@@ -208,8 +222,20 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   };
 
   // ---------- judging ----------
+  // Keep the judge in sync with live setting changes (mode, sensitivity, tolerance, A4...).
+  const offSettings = settings.subscribe((s) => {
+    const p = settings.profile();
+    judge?.setConfig({ mode: s.inputMode, profile: p ?? s.profiles.usb, a4: s.a4, chordJudge: s.chordJudge });
+    pill.style.display = s.inputMode === 'none' ? 'none' : '';
+    debugPanel.style.display = s.debug ? '' : 'none';
+  });
+  debugPanel.style.display = settings.get().debug ? '' : 'none';
+
   function onResult(r: NoteResult): void {
     if (!score) return;
+    lastResult = r;
+    if (r.verdict === 'miss') lastMiss = r;
+    if (falseTest && ['hit', 'early', 'late', 'partial'].includes(r.verdict)) falseTest.hits++;
     score.add(r);
     tab?.results.set(r.event.index, r.verdict);
     highway?.results.set(r.event.index, r.verdict);
@@ -226,6 +252,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   }
 
   const offFrame = audioInput.onFrame((f) => {
+    lastFrame = f;
     if (!player || !judge) return;
     const jf = pipeline.toJudgeFrame(f);
     monitor.setBleedWarning(pipeline.bleedWarning());
@@ -270,6 +297,44 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     player?.setRate(r);
     judge?.setConfig({ rate: r });
     renderPause();
+  };
+
+  const setTranspose = async (n: number) => {
+    if (!player || !originalAudio || n === transpose) return;
+    const at = player.time();
+    player.pause();
+    overlay.textContent = t('transposing');
+    overlay.style.display = '';
+    hidePause();
+    try {
+      const audio = n === 0 ? originalAudio : await shiftInWorker(originalAudio, n);
+      if (disposed) return;
+      const next = new SongPlayer(audio);
+      next.setVolume(settings.get().songVolume);
+      next.setRate(settings.get().playbackRate);
+      await next.ready();
+      next.onEnded = player.onEnded;
+      player.destroy();
+      player = next;
+      reference = new SongReference(audio);
+      pipeline.setSong(player, reference);
+      transpose = n;
+      await loadChart(arr, difficulty);
+      seekTo(at);
+    } catch (e) {
+      toast(`${t('error')}: ${(e as Error).message}`);
+    } finally {
+      overlay.style.display = 'none';
+      showPause();
+    }
+  };
+
+  const runFalseTest = async () => {
+    falseTest = { until: 0, hits: 0 };
+    falseTestResult = null;
+    await resume();
+    if (!player?.playing) return;
+    falseTest.until = performance.now() + 10000;
   };
 
   const renderLoopBar = () => {
@@ -356,6 +421,8 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   };
   const hidePause = () => {
     pauseHost.style.display = 'none';
+    tunerWidget?.destroy();
+    tunerWidget = null;
   };
 
   function renderPause(): void {
@@ -381,11 +448,33 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       h('button', { class: 'big', onclick: () => navigate({ name: 'library' }) }, `‹ ${t('toLibrary')}`),
     );
     const rate = Math.round((player.playbackRate ?? 1) * 100);
+    tunerWidget?.destroy();
+    tunerWidget = miniTuner(chart);
+    const p = settings.profile();
+    const eShift = toEStandardShift(chart.info.tuning.map((v) => v - transpose), chart.isBass);
+    const modes: InputMode[] = ['usb', 'acoustic', 'unplugged', 'none'];
     const right = h('div', { class: 'pause-right' },
       h('div', { class: 'prow seekrow' }, pauseTime, pauseSeek,
         chip('A', loop.a !== null, () => setLoopPoint('a')),
         chip('B', loop.b !== null, () => setLoopPoint('b')),
         loop.a !== null || loop.b !== null ? chip('✕ A-B', false, clearLoop) : null),
+      tunerWidget.el,
+      h('div', { class: 'prow' },
+        audioInput.status !== 'running' && s.inputMode !== 'none' ? chip(`🎤 ${t('startInput')}`, false, () => void ensureInput(true).then(renderPause)) : null,
+        h('span', { class: 'small muted' }, `${t('transpose')}:`),
+        chip(t('original'), transpose === 0, () => void setTranspose(0)),
+        eShift !== null ? chip(`${t('toEStandard')} (${eShift > 0 ? '+' : ''}${eShift})`, transpose === eShift, () => void setTranspose(eShift)) : null,
+        ...[-2, -1, 1, 2].filter((v) => v !== eShift).map((v) => chip(`${v > 0 ? '+' : ''}${v}`, transpose === v, () => void setTranspose(v)))),
+      h('div', { class: 'plabel' }, t('inputMode')),
+      h('div', { class: 'prow' }, ...modes.map((m) => chip(modeLabel(m), s.inputMode === m, () => {
+        settings.update({ inputMode: m });
+        void ensureInput(true).then(() => { configureInput(); renderPause(); });
+      }))),
+      p && s.inputMode !== 'none'
+        ? h('div', { class: 'prow sens' },
+            slider(`${t('gain')} (${t('sensitivity')})`, -12, 36, 1, p.gainDb, (v) => { settings.updateProfile(s.inputMode as Exclude<InputMode, 'none'>, { gainDb: v }); audioInput.setGainDb(v); }, (v) => `${v} dB`),
+            slider(t('gate'), -80, -20, 1, p.gateDb, (v) => settings.updateProfile(s.inputMode as Exclude<InputMode, 'none'>, { gateDb: v }), (v) => `${v} dB`))
+        : null,
       h('div', { class: 'plabel' }, t('speed')),
       h('div', { class: 'prow' },
         ...SPEEDS.map((v) => chip(`${v}%`, rate === v, () => setRate(v / 100))),
@@ -398,6 +487,18 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       h('div', { class: 'prow' },
         ...(['hybrid', 'highway', 'tab'] as ViewMode[]).map((m) => chip(t(m), s.viewMode === m, () => setView(m))),
         toggle(t('invertStrings'), s.invertStrings, (v) => { settings.update({ invertStrings: v }); highway?.setInvert(v); })),
+      h('div', { class: 'prow' },
+        h('span', { class: 'small muted' }, t('noteSpeed')),
+        ...[0.75, 1, 1.25, 1.5, 2].map((v) => chip(`${v}x`, s.noteSpeed === v, () => { settings.update({ noteSpeed: v }); if (highway) highway.opts.noteSpeed = v; renderPause(); })),
+        h('span', { class: 'small muted' }, t('hzoom')),
+        ...[0.75, 1, 1.5, 2].map((v) => chip(`${v}x`, s.tabZoom === v, () => { settings.update({ tabZoom: v }); if (tab) tab.opts.zoom = v; renderPause(); }))),
+      h('div', { class: 'prow' },
+        toggle(t('showDiagrams'), s.showDiagrams, (v) => { settings.update({ showDiagrams: v }); lastDiagKey = ''; }),
+        h('span', { class: 'small muted' }, t('diagramSize')),
+        ...[0.75, 1, 1.25, 1.5].map((v) => chip(`${v}x`, s.diagramScale === v, () => { settings.update({ diagramScale: v }); lastDiagKey = ''; renderPause(); })),
+        toggle(t('debugMode'), s.debug, (v) => settings.update({ debug: v })),
+        s.debug && s.inputMode !== 'none' ? chip(t('falseTest'), false, () => void runFalseTest()) : null,
+        falseTestResult !== null ? h('b', { class: falseTestResult === 0 ? 'ok' : 'bad' }, `${t('falseTestResult')}: ${falseTestResult}`) : null),
       h('div', { class: 'plabel' }, t('sections')),
       h('div', { class: 'secgrid' }, ...sections),
       h('div', { class: 'prow' }, chip(`⚙ ${t('moreSettings')}`, showMore, () => { showMore = !showMore; renderPause(); })),
@@ -498,22 +599,71 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     }
     let next = nh && (!ne || nh.start <= ne.time) ? nh.chordId : ne?.chordId ?? -1;
     if (next === cur) next = -1;
-    const key = `${cur}|${next}|${settings.get().lang}`;
+    const s = settings.get();
+    // Base size: 15 % of the stage width (current chord), next chord at 70 %. Canvas bitmaps use
+    // devicePixelRatio so text stays sharp on Retina displays.
+    const cw = Math.round(Math.max(110, Math.min(320, stage.clientWidth * 0.15 * s.diagramScale)));
+    const key = `${cur}|${next}|${s.lang}|${cw}|${s.showDiagrams}`;
     if (key === lastDiagKey) return;
     lastDiagKey = key;
+    diagrams.style.display = s.showDiagrams ? '' : 'none';
+    // The diagram already carries the chord name; the big centre label is only used without it.
+    chordNow.style.display = s.showDiagrams ? 'none' : '';
+    chordNow.textContent = cur >= 0 ? chordLabel(chart.chordTemplates[cur]?.name) : '';
+    if (!s.showDiagrams) return;
     const labels = { unknownName: t('chordUnknown'), unknownFingers: t('fingersUnknown'), next: t('next') };
     const strings = chart.isBass ? 4 : 6;
-    const c1 = diag.getContext('2d')!;
-    c1.setTransform(2, 0, 0, 2, 0, 0);
-    c1.clearRect(0, 0, 170, 210);
-    drawChordDiagram(c1, chart.chordTemplates[cur], 0, 0, 170, 210, labels, strings);
-    diag.style.visibility = cur >= 0 ? 'visible' : 'hidden';
-    const c2 = diagNext.getContext('2d')!;
-    c2.setTransform(2, 0, 0, 2, 0, 0);
-    c2.clearRect(0, 0, 110, 130);
-    drawChordDiagram(c2, chart.chordTemplates[next], 0, 0, 110, 130, labels, strings, true);
-    diagNext.style.visibility = next >= 0 ? 'visible' : 'hidden';
-    chordNow.textContent = cur >= 0 ? chordLabel(chart.chordTemplates[cur]?.name) : '';
+    const dpr = Math.min(3, window.devicePixelRatio || 1);
+    const paint = (cv: HTMLCanvasElement, id: number, w: number, small: boolean) => {
+      const hgt = Math.round(w * 1.24);
+      cv.style.width = `${w}px`;
+      cv.style.height = `${hgt}px`;
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(hgt * dpr);
+      const c = cv.getContext('2d')!;
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, w, hgt);
+      drawChordDiagram(c, chart!.chordTemplates[id], 0, 0, w, hgt, labels, strings, small);
+      cv.style.visibility = id >= 0 ? 'visible' : 'hidden';
+    };
+    paint(diag, cur, cw, false);
+    paint(diagNext, next, Math.round(cw * 0.7), true);
+  };
+
+  const fmtHz = (f: number) => `${f.toFixed(1)} Hz`;
+  const updateDebug = (judgeTime: number) => {
+    const s = settings.get();
+    if (!s.debug) return;
+    const p = settings.profile();
+    const f = lastFrame;
+    const rows: [string, string, string?][] = [];
+    rows.push([t('inputMode'), modeLabel(s.inputMode)]);
+    rows.push([t('inputDevice'), `${audioInput.applied?.label ?? '—'} (${audioInput.status})`]);
+    const pend = judge?.pending(judgeTime);
+    rows.push([t('expected'), pend && pend.pitches.length ? pend.pitches.map((x) => `${noteName(x.midi)} ${fmtHz(x.freq)}`).join(', ') + ` @${pend.event.time.toFixed(2)}s` : '—']);
+    if (f && p) {
+      const db = toDb(f.rms);
+      rows.push([t('level'), `${db.toFixed(1)} dB / gate ${p.gateDb} dB`, db < p.gateDb ? 'bad' : 'ok']);
+      // Only a confident, gated reading counts as a detection — mere input presence does not.
+      const ok = f.freq > 0 && f.clarity >= p.clarity && db >= p.gateDb;
+      rows.push([t('detected'), ok ? `${fmtHz(f.freq)} ${noteName(freqToMidi(f.freq, s.a4))}` : db < p.gateDb ? t('belowGate') : t('noDetection'), ok ? 'ok' : 'bad']);
+      rows.push([t('confidence'), `${Math.round(f.clarity * 100)}% (≥${Math.round(p.clarity * 100)}%)`]);
+      if (ok && pend && pend.pitches.length) {
+        const c = pend.pitches.map((x) => centsBetween(f.freq, x.freq)).reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a));
+        rows.push([t('centsDiff'), `${c > 0 ? '+' : ''}${c.toFixed(0)}`, Math.abs(c) <= p.pitchToleranceCents ? 'ok' : 'bad']);
+      }
+      rows.push([t('noise'), `${pipeline.noiseDb.toFixed(0)} dB · bleed ${pipeline.bleedDb.toFixed(0)} dB`, pipeline.bleedWarning() ? 'bad' : undefined]);
+      if (s.inputMode !== 'usb' && p.bleedGain <= 0) rows.push(['⚠', t('uncalibrated'), 'bad']);
+    }
+    if (lastResult) rows.push([t('timing'), `${t(lastResult.verdict === 'partial' ? 'partial' : (lastResult.verdict as 'hit'))}${lastResult.offsetMs !== undefined ? ` ${lastResult.offsetMs > 0 ? '+' : ''}${Math.round(lastResult.offsetMs)} ms` : ''}`]);
+    if (lastMiss?.missReason) {
+      const m = lastMiss;
+      const det = m.detectedFreq ? ` — ${t('detected')} ${fmtHz(m.detectedFreq)} (${(m.detectedCents ?? 0) > 0 ? '+' : ''}${Math.round(m.detectedCents ?? 0)}¢)` : '';
+      const exp = m.expectedFreq ? ` / ${t('expected')} ${fmtHz(m.expectedFreq)}` : '';
+      rows.push([t('lastMiss'), `${t(`miss.${m.missReason}` as 'hit')}${det}${exp}`, 'bad']);
+    }
+    if (falseTest) rows.push([t('falseTestResult'), `${falseTest.hits} (${Math.max(0, Math.ceil((falseTest.until - performance.now()) / 1000))} s)`]);
+    debugPanel.replaceChildren(...rows.map(([k, v, cls]) => h('div', null, h('span', { class: 'k' }, k), h('span', { class: cls ?? '' }, v))));
   };
 
   // ---------- render loop ----------
@@ -538,6 +688,13 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     if (pnow - lastUi > 100) {
       lastUi = pnow;
       progFill.style.width = `${(now / player.duration) * 100}%`;
+      updateDebug(now - ((p?.inputOffsetMs ?? 0) / 1000) * rate);
+    }
+    if (falseTest && falseTest.until > 0 && pnow > falseTest.until) {
+      falseTestResult = falseTest.hits;
+      falseTest = null;
+      player.pause();
+      showPause();
     }
     if (!player.playing && player.el.ended && !resultsShown && loop.b === null) void finish();
   };
@@ -577,6 +734,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       const decoded = await decodeWem(wem);
       if (disposed) return;
       player = new SongPlayer(decoded);
+      originalAudio = decoded;
       reference = new SongReference(decoded);
       pipeline.setSong(player, reference);
       player.setVolume(settings.get().songVolume);
@@ -607,6 +765,8 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     cancelAnimationFrame(raf);
     clearTimeout(bannerTimer);
     offFrame();
+    offSettings();
+    tunerWidget?.destroy();
     monitor.destroy();
     ro.disconnect();
     window.removeEventListener('keydown', onKey);

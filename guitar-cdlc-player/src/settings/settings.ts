@@ -60,6 +60,11 @@ export interface Settings {
   leftHanded: boolean;
   /** Highway: false = low string on top (looking down at the guitar); true = TAB order. */
   invertStrings: boolean;
+  /** Chord diagrams: visible + size multiplier (base = 15 % of the stage width). */
+  showDiagrams: boolean;
+  diagramScale: number;
+  /** Real-time judging debug panel. */
+  debug: boolean;
   onboarded: boolean;
 }
 
@@ -117,6 +122,9 @@ export function defaultSettings(): Settings {
     a4: 440,
     leftHanded: false,
     invertStrings: false,
+    showDiagrams: true,
+    diagramScale: 1,
+    debug: false,
     onboarded: false,
   };
 }

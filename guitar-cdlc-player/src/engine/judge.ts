@@ -1,4 +1,4 @@
-import { centsBetween } from '../audio/notes';
+﻿import { centsBetween } from '../audio/notes';
 import { bandPeak, fromDb, harmonicSalience } from '../audio/dsp';
 import type { InputMode, InputProfile } from '../settings/settings';
 import { Tech, type PlayChart, type PlayEvent } from '../types/song';
@@ -6,6 +6,8 @@ import { expectedPitch, gemKind, type ExpectedPitch } from './expected';
 
 export type Verdict = 'hit' | 'early' | 'late' | 'partial' | 'miss' | 'unjudged';
 export type UnjudgedReason = 'technique' | 'bleed' | 'chord-off' | 'no-spectrum';
+/** Why an expected note was not found (debug mode shows these; never inferred from mere input presence). */
+export type MissReason = 'quiet' | 'unclear' | 'wrong-pitch' | 'octave' | 'no-attack' | 'weak-evidence' | 'chord-incomplete';
 
 export interface NoteResult {
   event: PlayEvent;
@@ -16,6 +18,11 @@ export interface NoteResult {
   expected?: number;
   confidence: number;
   reason?: UnjudgedReason;
+  missReason?: MissReason;
+  /** Closest confident detection during the window (Hz) and its cent difference to the target. */
+  detectedFreq?: number;
+  detectedCents?: number;
+  expectedFreq?: number;
 }
 
 export interface JudgeFrame {
@@ -50,6 +57,13 @@ interface Target {
   streak: number;
   prevMatched: number;
   frames: number;
+  loudFrames: number;
+  confidentFrames: number;
+  closestFreq: number;
+  closestDt: number;
+  closestCents: number;
+  matchedNoAttack: number;
+  maxRatio: number;
   done: boolean;
 }
 
@@ -155,7 +169,7 @@ export class Judge {
       else if (pitched.length === 0) kind = 'unsupported';
       else kind = pitched.length >= 2 ? 'chord' : 'single';
       const pitches = pitched.map((g) => expectedPitch(g, this.chart, this.cfg.a4));
-      this.targets.push({ event, kind, pitches, baseline: pitches.map(() => Infinity), bestMatched: 0, bestConfidence: 0, bleedDominated: 0, streak: 0, prevMatched: 0, frames: 0, done: false });
+      this.targets.push({ event, kind, pitches, baseline: pitches.map(() => Infinity), bestMatched: 0, bestConfidence: 0, bleedDominated: 0, streak: 0, prevMatched: 0, frames: 0, loudFrames: 0, confidentFrames: 0, closestFreq: 0, closestDt: Infinity, closestCents: Infinity, matchedNoAttack: 0, maxRatio: 0, done: false });
     }
   }
 
@@ -209,6 +223,18 @@ export class Judge {
       if (t.event.time - early > f.songTime) break;
       if (t.done || f.songTime > t.event.time + late) continue;
       t.frames++;
+      if (f.rms >= gate) t.loudFrames++;
+      if (f.rms >= gate && f.clarity >= p.clarity && f.freq > 0 && t.pitches[0]) {
+        t.confidentFrames++;
+        // Report what was sounding right after the expected attack (not the "closest" pitch,
+        // which could be a neighbouring note still ringing).
+        const dt = Math.abs(f.songTime - (t.event.time + 0.04 * this.cfg.rate));
+        if (dt < t.closestDt) {
+          t.closestDt = dt;
+          t.closestFreq = f.freq;
+          t.closestCents = t.pitches.map((pp) => centsBetween(f.freq, pp.freq)).reduce((a, b) => (Math.abs(b) < Math.abs(a) ? b : a));
+        }
+      }
       if (t.kind === 'unsupported') continue;
       if (t.kind === 'muted') {
         if (recentOnset && f.rms >= gate) this.finish(t, 'match', this.lastOnset, 1, 1, 1);
@@ -244,6 +270,8 @@ export class Judge {
         if (mic) match = spectral || (mpm && ev.bleedShare < 0.3 && attacked);
         else match = ((mpm || octave) && attacked) || (p.spectral && spectral && recentOnset);
         const at = recentOnset ? this.lastOnset : recentPitchOnset ? this.lastPitchOnset : f.songTime;
+        t.maxRatio = Math.max(t.maxRatio, ev.ratio);
+        if (!match && (mpm || spectralNow) && !attacked) t.matchedNoAttack++;
         if (match) this.finish(t, 'match', at, 1, 1, Math.min(1, Math.max(f.clarity, ev.ratio / (2 * p.salienceRatio))));
         continue;
       }
@@ -301,7 +329,33 @@ export class Judge {
       return this.emit(t, { verdict: 'partial', matched: t.bestMatched, expected: t.pitches.length, confidence: t.bestConfidence });
     }
     if (bleedy) return this.emit(t, { verdict: 'unjudged', reason: 'bleed', confidence: 0 });
-    this.emit(t, { verdict: 'miss', matched: t.bestMatched, expected: t.pitches.length, confidence: t.bestConfidence });
+    this.emit(t, { verdict: 'miss', matched: t.bestMatched, expected: t.pitches.length, confidence: t.bestConfidence, ...this.missDiagnosis(t) });
+  }
+
+  /** Concrete reason for a MISS, based on what the detector actually saw during the window. */
+  private missDiagnosis(t: Target): Pick<NoteResult, 'missReason' | 'detectedFreq' | 'detectedCents' | 'expectedFreq'> {
+    const tol = this.cfg.profile.pitchToleranceCents;
+    const base = { expectedFreq: t.pitches[0]?.freq, detectedFreq: t.closestFreq || undefined, detectedCents: Number.isFinite(t.closestCents) ? t.closestCents : undefined };
+    let missReason: MissReason;
+    if (t.kind === 'chord') missReason = 'chord-incomplete';
+    else if (t.loudFrames === 0) missReason = 'quiet';
+    else if (t.matchedNoAttack > 0) missReason = 'no-attack';
+    else if (t.confidentFrames === 0) missReason = 'unclear';
+    else if (Math.abs(Math.abs(t.closestCents) - 1200) < tol) missReason = 'octave';
+    else if (Math.abs(t.closestCents) > tol) missReason = 'wrong-pitch';
+    else missReason = 'weak-evidence';
+    return { ...base, missReason };
+  }
+
+  /** First target still waiting for a verdict at `songTime` (debug read-out). */
+  pending(songTime: number): { event: PlayEvent; pitches: ExpectedPitch[] } | null {
+    const { late } = this.windows;
+    for (let i = this.next; i < this.targets.length; i++) {
+      const t = this.targets[i];
+      if (t.done || t.event.time + late < songTime) continue;
+      return { event: t.event, pitches: t.pitches };
+    }
+    return null;
   }
 
   private finish(t: Target, _kind: 'match', time: number, matched: number, expected: number, confidence: number): void {
@@ -315,7 +369,7 @@ export class Judge {
     const nextEvent = this.chart.events[t.event.index + 1];
     const gap = nextEvent ? (nextEvent.time - t.event.time) / 2 : 0.08;
     if (t.pitches[0]) this.blockUntil.set(Math.round(t.pitches[0].midi), Math.max(time, t.event.time) + Math.min(gap, 0.08 * this.cfg.rate));
-    this.emit(t, { verdict, offsetMs, matched, expected, confidence });
+    this.emit(t, { verdict, offsetMs, matched, expected, confidence, expectedFreq: t.pitches[0]?.freq, detectedFreq: t.closestFreq || undefined, detectedCents: Number.isFinite(t.closestCents) ? t.closestCents : undefined });
   }
 
   private emit(t: Target, r: Omit<NoteResult, 'event'>): void {

@@ -31,6 +31,25 @@ export function parseWav(wav: ArrayBuffer): DecodedAudio {
   throw new Error('WAV data chunk missing');
 }
 
+/** Pitch-shifts decoded song audio in a module worker (keeps the main thread responsive). */
+export function shiftInWorker(audio: DecodedAudio, semitones: number): Promise<DecodedAudio> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./pitchShift.worker.ts', import.meta.url), { type: 'module' });
+    worker.onmessage = (ev: MessageEvent<{ audio?: DecodedAudio; error?: string }>) => {
+      worker.terminate();
+      if (ev.data.audio) resolve(ev.data.audio);
+      else reject(new Error(ev.data.error ?? 'pitch shift failed'));
+    };
+    worker.onerror = (e) => {
+      worker.terminate();
+      reject(new Error(e.message));
+    };
+    // Copy: the original stays usable (e.g. switching back to the original key).
+    const copy = audio.wav.slice(0);
+    worker.postMessage({ audio: { ...audio, wav: copy }, semitones }, [copy]);
+  });
+}
+
 /** Decodes WEM audio in a dedicated worker using vgmstream (WebAssembly). */
 export function decodeWem(wem: Uint8Array, timeoutMs = 120_000): Promise<DecodedAudio> {
   return new Promise((resolve, reject) => {

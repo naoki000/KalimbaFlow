@@ -78,10 +78,18 @@ describe('Judge - USB (clean DI signal)', () => {
 
   it('misses wrong notes (semitone off) and silence', () => {
     const wrong = render(makeChart(), 0.5, 1);
-    expect(count(singles(run('usb', wrong)), 'hit', 'early', 'late')).toBe(0);
+    const wr = singles(run('usb', wrong));
+    expect(count(wr, 'hit', 'early', 'late')).toBe(0);
+    // MISS reasons come from what was actually detected, not from mere input presence.
+    for (const r of wr) {
+      expect(r.missReason).toBe('wrong-pitch');
+      expect(Math.abs((r.detectedCents ?? 0) - 100)).toBeLessThan(25);
+    }
     const silent = new Float32Array(SR * 6);
     noise(silent, 0.0005);
-    expect(count(run('usb', silent), 'hit', 'early', 'late', 'partial')).toBe(0);
+    const sr = run('usb', silent);
+    expect(count(sr, 'hit', 'early', 'late', 'partial')).toBe(0);
+    expect(singles(sr).every((r) => r.missReason === 'quiet')).toBe(true);
   });
 
   it('misses notes played an octave lower (not excused as a detector octave error)', () => {
@@ -89,6 +97,7 @@ describe('Judge - USB (clean DI signal)', () => {
     noise(low, 0.0005);
     const rs = singles(run('usb', low));
     expect(count(rs, 'hit', 'early', 'late')).toBe(0);
+    expect(rs.filter((r) => r.missReason === 'octave').length).toBeGreaterThanOrEqual(5);
   });
 
   it('classifies late playing as LATE', () => {

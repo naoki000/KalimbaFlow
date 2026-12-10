@@ -61,7 +61,8 @@ input[type='search'], input[type='number'] { background: var(--panel2); border: 
 /* Player */
 .player { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .stage { flex: 1; position: relative; min-height: 0; display: flex; flex-direction: column; }
-.stage canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+/* Only the highway/TAB canvases fill their pane (this selector used to stretch the chord diagram over the whole stage). */
+.stage .pane > canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 .pane { position: relative; min-height: 0; }
 .splitter { height: 14px; background: var(--panel); cursor: row-resize; touch-action: none; display: grid; place-items: center; }
 .splitter::after { content: ''; width: 60px; height: 4px; border-radius: 2px; background: var(--line); }
@@ -116,7 +117,7 @@ canvas.wave { width: 100%; height: 90px; background: #0a0d14; border-radius: 10p
 .hud-tr .streak.pop { animation: pop .35s ease-out; }
 .hud-tr .counts { font-size: 12px; color: #aab3cf; }
 @keyframes pop { 0% { transform: scale(1.6); } 100% { transform: scale(1); } }
-.hud-input { position: absolute; right: 16px; top: 104px; pointer-events: none; opacity: .85; }
+.hud-input { position: absolute; left: 16px; bottom: 14px; pointer-events: none; opacity: .85; }
 .hud-input .inputpill { background: rgba(10,13,24,.6); }
 .player.game .chordnow { top: 14px; font-size: 40px; letter-spacing: .03em; }
 .player.game .diagram { top: auto; bottom: 22px; right: 16px; background: rgba(12,15,28,.8); }
@@ -151,3 +152,17 @@ canvas.wave { width: 100%; height: 90px; background: #0a0d14; border-radius: 10p
 .pause .sec span { font-size: 12px; color: #8a93a8; }
 .pause .sec.active { border-color: #5cff9d; }
 @media (max-width: 800px) { .pause-card { grid-template-columns: 1fr; } }
+
+/* Chord diagrams: current + next side by side, right side under the score (≈15 % width). */
+.diagrams { position: absolute; right: 16px; top: 112px; display: flex; gap: 8px; align-items: flex-start; pointer-events: none; z-index: 2; }
+.diagrams canvas { display: block; border-radius: 12px; border: 1px solid #2c3447; background: rgba(12,15,28,.85); }
+.diagrams .cd-next { opacity: .8; }
+.debugpanel { position: absolute; left: 16px; top: 100px; z-index: 3; background: rgba(6,8,16,.85); border: 1px solid #2c3447; border-radius: 10px; padding: 8px 10px; font-size: 12px; line-height: 1.55; max-width: min(460px, 45%); pointer-events: none; font-variant-numeric: tabular-nums; }
+.debugpanel .k { display: inline-block; min-width: 92px; color: #8a93a8; }
+.minituner { background: rgba(20,26,44,.9); border: 1px solid #2c3447; border-radius: 12px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.minituner .strings { gap: 6px; }
+.minituner .strings .s { padding: 4px; }
+.minituner .strings .s b { font-size: 18px; }
+.minituner .cents { font-size: 11px; color: #ffcf5c; min-height: 14px; }
+.small-needle { height: 18px; }
+.pause .sens .slider { flex: 1; min-width: 240px; }

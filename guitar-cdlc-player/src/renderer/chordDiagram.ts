@@ -1,4 +1,4 @@
-import type { ChordTemplate } from '../types/song';
+﻿import type { ChordTemplate } from '../types/song';
 import { STRING_COLORS, THEME, chordLabel } from './theme';
 
 export interface DiagramLabels {
@@ -30,7 +30,9 @@ export function drawChordDiagram(
     return;
   }
   const name = chordLabel(tpl.name);
-  const titleSize = small ? 14 : 22;
+  // All sizes scale with the box width so the diagram stays sharp and proportional at any size.
+  const k = w / 170;
+  const titleSize = Math.round((small ? 15 : 22) * k);
   ctx.fillStyle = name === '?' ? THEME.dim : THEME.accent;
   ctx.font = `800 ${titleSize}px system-ui, sans-serif`;
   ctx.textAlign = 'center';
@@ -46,7 +48,7 @@ export function drawChordDiagram(
   const base = maxF > 4 ? minF : 1;
 
   const gx = x + w * 0.18, gw = w * 0.7;
-  const gy = y + titleSize + (small ? 18 : 28), gh = h - (gy - y) - (small ? 8 : 26);
+  const gy = y + titleSize + (small ? 22 : 28) * k, gh = h - (gy - y) - (small ? 10 : 26) * k;
   const sx = (s: number) => gx + (gw * s) / (strings - 1);
   const fy = (r: number) => gy + (gh * r) / rows;
 
@@ -69,7 +71,7 @@ export function drawChordDiagram(
   }
   if (base > 1) {
     ctx.fillStyle = THEME.text;
-    ctx.font = `700 ${small ? 10 : 13}px system-ui, sans-serif`;
+    ctx.font = `700 ${Math.round(13 * k)}px system-ui, sans-serif`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.fillText(`${base}fr`, gx - 6, fy(0.5));
@@ -99,15 +101,15 @@ export function drawChordDiagram(
     const cx = sx(s);
     if (f < 0) {
       ctx.fillStyle = THEME.miss;
-      ctx.font = `800 ${small ? 11 : 15}px system-ui, sans-serif`;
-      ctx.fillText('×', cx, gy - (small ? 8 : 12));
+      ctx.font = `800 ${Math.round(15 * k)}px system-ui, sans-serif`;
+      ctx.fillText('×', cx, gy - 12 * k);
       return;
     }
     if (f === 0) {
       ctx.strokeStyle = THEME.hit;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(cx, gy - (small ? 8 : 12), small ? 4 : 6, 0, Math.PI * 2);
+      ctx.arc(cx, gy - 12 * k, 6 * k, 0, Math.PI * 2);
       ctx.stroke();
       return;
     }
@@ -125,7 +127,7 @@ export function drawChordDiagram(
   });
   if (!small) {
     ctx.fillStyle = THEME.dim;
-    ctx.font = '11px system-ui, sans-serif';
+    ctx.font = `${Math.round(11 * k)}px system-ui, sans-serif`;
     ctx.textBaseline = 'bottom';
     const fr = frets.map((f) => (f < 0 ? 'x' : String(f))).join(' ');
     ctx.fillText(anyFingerUnknown ? `${fr}  (${labels.unknownFingers})` : fr, x + w / 2, y + h - 4);

@@ -5,6 +5,9 @@ import type { JudgeFrame } from '../engine/judge';
 import type { InputProfile } from '../settings/settings';
 import { toDb } from './dsp';
 
+/** Used until calibration step 4 measures the real coupling (built-in speaker -> mic). */
+export const DEFAULT_BLEED_GAIN = 0.25;
+
 /**
  * Converts analysis frames (AudioContext time) into judge frames on the common song timeline,
  * and predicts the song's leakage into the microphone for spectral subtraction.
@@ -54,12 +57,15 @@ export class InputPipeline {
       binHz: f.binHz,
     };
     if (this.reference && player.playing) {
-      const heard = clock - (p.bleedDelayMs / 1000) * rate;
-      this.bleedDb = toDb(this.reference.rmsAt(heard, 0.05) * p.bleedGain * player.el.volume);
-      if (p.bleedSuppression && p.bleedGain > 0 && f.spectrum && f.binHz) {
+      const fallback = p.bleedGain <= 0 && p.bleedSuppression;
+      // Uncalibrated mic mode: assume a conservative speaker->mic coupling instead of none.
+      const coupling = fallback ? DEFAULT_BLEED_GAIN : p.bleedGain;
+      const heard = clock - ((fallback ? 40 : p.bleedDelayMs) / 1000) * rate;
+      this.bleedDb = toDb(this.reference.rmsAt(heard, 0.05) * coupling * player.el.volume);
+      if (p.bleedSuppression && coupling > 0 && f.spectrum && f.binHz) {
         const size = f.spectrum.length * 2;
         const ref = this.reference.spectrumAt(heard, size, f.binHz * size, rate);
-        const g = p.bleedGain * player.el.volume;
+        const g = coupling * player.el.volume;
         for (let i = 0; i < ref.length; i++) ref[i] *= g;
         frame.bleed = ref;
       }

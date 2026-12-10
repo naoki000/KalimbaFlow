@@ -1,7 +1,7 @@
 /* Service worker template - cache version and precache list are injected at build time (vite.config.ts). */
-const VERSION = 'abe0898b9607e843';
+const VERSION = '68d08022d1501cf5';
 const CACHE = `gcp-${VERSION}`;
-const PRECACHE = ["./","./assets/index-kdtymo8Q.js","./assets/index-DAdNfO-J.css","./assets/pitch-worklet-Bv9kJ4oC.js","./icons/apple-touch-icon.png","./icons/icon-192.png","./icons/icon-512.png","./icons/icon-maskable-512.png","./manifest.webmanifest","./wasm/vgmstream-cli.js","./wasm/vgmstream-cli.wasm","./wasm/vgmstream-worker.js"];
+const PRECACHE = ["./","./assets/index-CXrziblY.js","./assets/index-Dcr6DESk.css","./assets/pitch-worklet-Bv9kJ4oC.js","./assets/pitchShift.worker-CKOpOzKU.js","./icons/apple-touch-icon.png","./icons/icon-192.png","./icons/icon-512.png","./icons/icon-maskable-512.png","./manifest.webmanifest","./wasm/vgmstream-cli.js","./wasm/vgmstream-cli.wasm","./wasm/vgmstream-worker.js"];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
