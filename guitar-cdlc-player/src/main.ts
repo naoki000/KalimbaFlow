@@ -11,8 +11,10 @@ import { setRouteHandler, type Route } from './ui/router';
 
 const root = document.getElementById('app')!;
 let cleanup: (() => void) | null = null;
+let currentRoute: Route['name'] = 'library';
 
 function navigate(route: Route): void {
+  currentRoute = route.name;
   cleanup?.();
   cleanup = null;
   clear(root);
@@ -44,12 +46,20 @@ function checkSupport(): boolean {
 
 if ('serviceWorker' in navigator && import.meta.env.PROD) {
   const hadController = !!navigator.serviceWorker.controller;
-  navigator.serviceWorker.register('./sw.js').then((reg) => {
-    reg.addEventListener('updatefound', () => {
-      const w = reg.installing;
-      w?.addEventListener('statechange', () => {
-        if (w.state === 'activated' && hadController) toast(t('updateAvailable'), 5000);
-      });
+  let reloading = false;
+  // A new build took over: reload right away unless the user is mid-song.
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    if (currentRoute === 'player') toast(t('updateAvailable'), 6000);
+    else {
+      reloading = true;
+      location.reload();
+    }
+  });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    void reg.update();
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void reg.update();
     });
   });
 }
