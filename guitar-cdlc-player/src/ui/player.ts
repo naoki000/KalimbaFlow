@@ -26,6 +26,12 @@ import { ensureInput, inputMonitor } from './inputMonitor';
 import { showResults } from './results';
 import { WakeLock } from './wakeLock';
 
+const SPEEDS = [50, 60, 70, 80, 90, 100];
+
+/**
+ * Game-style play screen: while playing only the highway/TAB and a minimal HUD are shown;
+ * tapping anywhere pauses and opens a large touch-friendly pause menu.
+ */
 export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?: string): () => void {
   let disposed = false;
   let psarc: Psarc | null = null;
@@ -38,96 +44,58 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   let tab: TabRenderer | null = null;
   let highway: HighwayRenderer | null = null;
   let raf = 0;
+  let loaded = false;
   let arr: ArrangementInfo = song.arrangements.find((a) => a.id === arrangementId) ?? song.arrangements[0];
   let difficulty = 100;
   const loop = { a: null as number | null, b: null as number | null };
   let waiting: PlayEvent | null = null;
   let resultsShown = false;
   let countingIn = false;
+  let currentSection = -1;
   const sngCache = new Map<string, Sng>();
   const wake = new WakeLock();
   const monitor = inputMonitor(true);
   const pipeline = new InputPipeline(null, null, () => settings.profile());
 
-  // ---------- DOM ----------
+  // ---------- stage ----------
   const overlay = h('div', { class: 'overlay-msg' }, t('loading'));
   const hwCanvas = h('canvas');
   const tabCanvas = h('canvas');
   const hwPane = h('div', { class: 'pane' }, hwCanvas);
-  const tabPane = h('div', { class: 'pane' }, tabCanvas);
+  const tabPane = h('div', { class: 'pane tabpane' }, tabCanvas);
   const splitter = h('div', { class: 'splitter' });
   const diag = h('canvas', { class: 'diagram', width: 340, height: 420 });
   const diagNext = h('canvas', { class: 'diagram next', width: 220, height: 260 });
-  const hudAcc = h('span', { class: 'acc' }, '');
-  const hudCombo = h('span', { class: 'combo' }, '');
-  const hudCounts = h('span', { class: 'counts' }, '');
-  const hud = h('div', { class: 'hud' }, hudAcc, hudCombo, hudCounts);
+  const sectionLabel = h('div', { class: 'section' }, '');
+  const hudTl = h('div', { class: 'hud-tl' }, h('div', { class: 'title' }, song.title), h('div', { class: 'artist' }, `${song.artist} · ${arr.name}`), sectionLabel);
+  const hudAcc = h('div', { class: 'acc' }, '');
+  const hudStreak = h('div', { class: 'streak' }, '');
+  const hudCounts = h('div', { class: 'counts' }, '');
+  const hudTr = h('div', { class: 'hud-tr' }, hudAcc, hudStreak, hudCounts);
   const chordNow = h('div', { class: 'chordnow' }, '');
-  const stage = h('div', { class: 'stage' }, hwPane, splitter, tabPane, diag, diagNext, hud, chordNow, overlay);
-  const playBtn = h('button', { class: 'bigbtn primary', onclick: () => void togglePlay() }, '▶');
-  const seek = h('input', { type: 'range', min: '0', max: '100', step: '0.01', value: '0' });
-  const marks = h('div', { class: 'marks' });
-  const abBar = h('div', { class: 'ab', style: 'display:none' });
-  const timeLabel = h('span', { class: 'small', style: 'min-width:90px;text-align:center' }, '0:00');
-  const speedSel = select(
-    Array.from({ length: 16 }, (_, i) => 25 + i * 5).map((v) => [String(v), `${v}%`] as [string, string]),
-    String(Math.round(settings.get().playbackRate * 100)),
-    (v) => setRate(Number(v) / 100),
-  );
-  const aBtn = h('button', { onclick: () => setLoopPoint('a') }, 'A');
-  const bBtn = h('button', { onclick: () => setLoopPoint('b') }, 'B');
-  const popoverHost = h('div');
-  const transport = h('div', { class: 'transport' },
-    playBtn,
-    h('button', { onclick: () => restart(), title: t('restart') }, '⏮'),
-    timeLabel,
-    h('div', { class: 'seek' }, marks, seek, abBar),
-    h('span', { class: 'small muted' }, t('speed')),
-    speedSel,
-    aBtn, bBtn,
-    h('button', { onclick: () => clearLoop() }, '✕AB'),
-    h('button', { onclick: () => openSections() }, t('sections')),
-    h('button', { onclick: () => openOptions() }, '⚙'),
-    popoverHost,
-  );
-  const arrSel = select(song.arrangements.map((a) => [a.id, `${a.name}${a.bonus ? ' (bonus)' : ''}`] as [string, string]), arr.id, (id) => void switchArrangement(id));
-  const diffLabel = h('span', { class: 'small' }, '100%');
-  const diffInput = h('input', { type: 'range', min: '0', max: '100', step: '10', value: '100', disabled: true, style: 'width:110px;accent-color:#ffcf5c' });
-  diffInput.addEventListener('change', () => void setDifficulty(Number(diffInput.value)));
-  const lockToggle = toggle('100%', true, (v) => {
-    diffInput.disabled = v;
-    if (v) void setDifficulty(100);
-  });
-  const viewBtns = (['hybrid', 'highway', 'tab'] as ViewMode[]).map((m) => h('button', { onclick: () => setView(m) }, t(m)));
-  const tuningInfo = h('span', { class: 'small muted' }, '');
-  const topbar = h('div', { class: 'topbar' },
-    h('button', { onclick: () => navigate({ name: 'library' }) }, `‹ ${t('back')}`),
-    h('div', { class: 'col', style: 'gap:0' }, h('b', null, song.title), h('span', { class: 'small muted' }, song.artist)),
-    arrSel,
-    h('span', { class: 'small muted' }, t('difficulty')), lockToggle, diffInput, diffLabel,
-    ...viewBtns,
-    tuningInfo,
-    h('span', { class: 'spacer' }),
-    monitor.el,
-    h('button', { onclick: () => chart && navigate({ name: 'tuner', tuning: chart.info.tuning, capo: chart.info.capo, isBass: chart.isBass, centOffset: chart.info.centOffset, back: { name: 'player', song, arrangementId: arr.id } }) }, t('tuner')),
-    h('button', { onclick: () => toggleFullscreen() }, '⛶'),
-  );
-  root.append(h('div', { class: 'player' }, topbar, stage, transport));
+  const banner = h('div', { class: 'banner' }, '');
+  const progFill = h('div', { class: 'fill' });
+  const progAB = h('div', { class: 'ab' });
+  const progMarks = h('div', { class: 'marks' });
+  const progress = h('div', { class: 'progress' }, progMarks, progAB, progFill);
+  const pauseHost = h('div', { class: 'pause', style: 'display:none' });
+  const pill = h('div', { class: 'hud-input' }, monitor.el);
+  if (settings.get().inputMode === 'none') pill.style.display = 'none';
+  const stage = h('div', { class: 'stage' }, hwPane, splitter, tabPane, diag, diagNext, hudTl, hudTr, pill, chordNow, banner, progress, overlay, pauseHost);
+  root.append(h('div', { class: 'player game' }, stage));
 
   // ---------- layout ----------
   const applyLayout = () => {
     const s = settings.get();
     const m = s.viewMode;
-    viewBtns.forEach((b, i) => (b.className = ['hybrid', 'highway', 'tab'][i] === m ? 'active' : ''));
     hwPane.style.display = m === 'tab' ? 'none' : '';
     tabPane.style.display = m === 'highway' ? 'none' : '';
     splitter.style.display = m === 'hybrid' ? '' : 'none';
     hwPane.style.flex = m === 'hybrid' ? `${s.highwaySplit} 1 0` : '1 1 0';
     tabPane.style.flex = m === 'hybrid' ? `${1 - s.highwaySplit} 1 0` : '1 1 0';
-    diag.style.display = diagNext.style.display = m === 'tab' && !s.tabPaged ? 'none' : '';
     if (m !== 'tab' && chart && !highway) {
       try {
-        highway = new HighwayRenderer(hwCanvas, chart, { noteSpeed: s.noteSpeed });
+        highway = new HighwayRenderer(hwCanvas, chart, { noteSpeed: s.noteSpeed, invertStrings: s.invertStrings });
       } catch (e) {
         toast(`WebGL unavailable: ${(e as Error).message}`);
       }
@@ -140,13 +108,14 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   const setView = (m: ViewMode) => {
     settings.update({ viewMode: m });
     applyLayout();
+    renderPause();
   };
   splitter.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
     splitter.setPointerCapture(e.pointerId);
     const rect = stage.getBoundingClientRect();
     const move = (ev: PointerEvent) => {
-      const v = Math.max(0.2, Math.min(0.8, (ev.clientY - rect.top) / rect.height));
-      settings.update({ highwaySplit: v });
+      settings.update({ highwaySplit: Math.max(0.3, Math.min(0.85, (ev.clientY - rect.top) / rect.height)) });
       applyLayout();
     };
     const up = () => {
@@ -156,11 +125,32 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     splitter.addEventListener('pointermove', move);
     splitter.addEventListener('pointerup', up);
   });
+  splitter.addEventListener('click', (e) => e.stopPropagation());
   const ro = new ResizeObserver(() => {
     highway?.resize();
     tab?.resize();
   });
   ro.observe(stage);
+
+  // Tap anywhere on the stage = pause (and open the menu).
+  stage.addEventListener('click', (e) => {
+    if (!loaded || pauseHost.contains(e.target as Node)) return;
+    if (player?.playing) {
+      player.pause();
+      wake.release();
+      showPause();
+    } else if (!countingIn && !waiting && pauseHost.style.display === 'none') showPause();
+  });
+  const onKey = (e: KeyboardEvent) => {
+    if (e.code === 'Space' && loaded) {
+      e.preventDefault();
+      if (player?.playing) {
+        player.pause();
+        showPause();
+      } else void resume();
+    }
+  };
+  window.addEventListener('keydown', onKey);
 
   // ---------- chart ----------
   const configureInput = () => {
@@ -193,12 +183,13 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     score = new ScoreKeeper(chart);
     metronome = new Metronome(chart.beats);
     metronome.reset(player?.time() ?? 0);
-    tuningInfo.textContent = `${tuningName(chart.info.tuning, chart.isBass)}${chart.info.capo ? ` · capo ${chart.info.capo}` : ''}${chart.info.centOffset ? ` · ${chart.info.centOffset}¢` : ''}`;
-    clear(marks);
+    (hudTl.children[1] as HTMLElement).textContent = `${song.artist} · ${a.name} · ${tuningName(chart.info.tuning, chart.isBass)}${chart.info.capo ? ` capo ${chart.info.capo}` : ''}`;
+    clear(progMarks);
     const dur = player?.duration ?? chart.songLength;
-    for (const sec of chart.sections) marks.append(h('span', { style: `left:${(sec.start / dur) * 100}%` }));
+    for (const sec of chart.sections) progMarks.append(h('span', { style: `left:${(sec.start / dur) * 100}%` }));
     configureInput();
     applyLayout();
+    lastHudKey = '';
     updateHud();
   };
 
@@ -207,13 +198,13 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     if (!a) return;
     arr = a;
     await loadChart(arr, difficulty);
+    renderPause();
   };
 
   const setDifficulty = async (pct: number) => {
     difficulty = pct;
-    diffInput.value = String(pct);
-    diffLabel.textContent = `${pct}%`;
     await loadChart(arr, pct);
+    renderPause();
   };
 
   // ---------- judging ----------
@@ -223,7 +214,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     tab?.results.set(r.event.index, r.verdict);
     highway?.results.set(r.event.index, r.verdict);
     const label = r.verdict === 'partial' ? `${r.matched}/${r.expected}` : r.verdict === 'unjudged' ? '–' : t(r.verdict as 'hit');
-    if (r.verdict !== 'unjudged') highway?.showFeedback(r.verdict, label);
+    if (r.verdict !== 'unjudged' && r.verdict !== 'hit') highway?.showFeedback(r.verdict, label);
     updateHud();
     if (r.verdict === 'miss' && settings.get().autoPause && player?.playing) {
       player.pause();
@@ -270,6 +261,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     tab?.results.clear();
     highway?.results.clear();
     resultsShown = false;
+    lastHudKey = '';
     updateHud();
   };
 
@@ -277,35 +269,38 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     settings.update({ playbackRate: r });
     player?.setRate(r);
     judge?.setConfig({ rate: r });
+    renderPause();
   };
 
+  const renderLoopBar = () => {
+    if (loop.a !== null && loop.b !== null && player) {
+      progAB.style.display = '';
+      progAB.style.left = `${(loop.a / player.duration) * 100}%`;
+      progAB.style.width = `${((loop.b - loop.a) / player.duration) * 100}%`;
+    } else progAB.style.display = 'none';
+  };
   const setLoopPoint = (which: 'a' | 'b') => {
     if (!player) return;
     loop[which] = player.time();
     if (loop.a !== null && loop.b !== null && loop.b < loop.a) [loop.a, loop.b] = [loop.b, loop.a];
-    renderLoop();
+    renderLoopBar();
+    renderPause();
   };
   const clearLoop = () => {
     loop.a = loop.b = null;
-    renderLoop();
+    renderLoopBar();
+    renderPause();
   };
-  const renderLoop = () => {
-    aBtn.className = loop.a !== null ? 'active' : '';
-    bBtn.className = loop.b !== null ? 'active' : '';
-    if (loop.a !== null && loop.b !== null && player) {
-      abBar.style.display = '';
-      abBar.style.left = `${(loop.a / player.duration) * 100}%`;
-      abBar.style.width = `${((loop.b - loop.a) / player.duration) * 100}%`;
-    } else abBar.style.display = 'none';
+  const practiceRange = (a: number, b: number) => {
+    loop.a = Math.max(0, a - 0.5);
+    loop.b = b;
+    renderLoopBar();
+    seekTo(loop.a);
   };
 
-  const togglePlay = async () => {
-    if (!player || countingIn) return;
-    if (player.playing) {
-      player.pause();
-      wake.release();
-      return;
-    }
+  const resume = async () => {
+    if (!player || countingIn || player.playing) return;
+    hidePause();
     await unlockAudio();
     if (settings.get().inputMode !== 'none') {
       await ensureInput();
@@ -319,8 +314,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       const now = player.time();
       const bi = Math.max(0, lowerBound(chart.beats, now) - 1);
       const interval = Math.max(0.25, Math.min(1.5, (chart.beats[bi + 1]?.time ?? now + 0.5) - (chart.beats[bi]?.time ?? now))) / player.playbackRate;
-      const ctx = audioContext();
-      const t0 = ctx.currentTime + 0.1;
+      const t0 = audioContext().currentTime + 0.1;
       for (let k = 0; k < 4; k++) {
         click(t0 + k * interval, k === 0, s.metronomeVolume);
         setTimeout(() => {
@@ -341,80 +335,101 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       void wake.acquire();
     } catch (e) {
       toast(String((e as Error).message ?? e));
+      showPause();
     }
   };
 
-  seek.addEventListener('input', () => {
+  // ---------- pause menu ----------
+  const pauseSeek = h('input', { type: 'range', min: '0', max: '100', step: '0.01', value: '0' });
+  const pauseTime = h('span', { class: 'time' }, '');
+  pauseSeek.addEventListener('input', () => {
     if (!player) return;
-    seekTo((Number(seek.value) / 100) * player.duration);
+    seekTo((Number(pauseSeek.value) / 100) * player.duration);
+    pauseTime.textContent = `${fmtTime(player.time())} / ${fmtTime(player.duration)}`;
   });
+  const chip = (label: string, active: boolean, onclick: () => void) => h('button', { class: `chip${active ? ' active' : ''}`, onclick }, label);
+  let showMore = false;
 
-  // ---------- popovers ----------
-  const closePopover = () => clear(popoverHost);
-  const openSections = () => {
-    if (popoverHost.firstChild) return closePopover();
-    if (!chart || !score) return;
-    const stats = score.stats.sections;
-    const list = h('div', { class: 'card popover sectionlist' });
-    chart.sections.forEach((sec, i) => {
+  const showPause = () => {
+    renderPause();
+    pauseHost.style.display = '';
+  };
+  const hidePause = () => {
+    pauseHost.style.display = 'none';
+  };
+
+  function renderPause(): void {
+    if (!player || !chart) return;
+    const s = settings.get();
+    clear(pauseHost);
+    pauseSeek.value = String((player.time() / player.duration) * 100);
+    pauseTime.textContent = `${fmtTime(player.time())} / ${fmtTime(player.duration)}`;
+    const stats = score?.stats.sections ?? [];
+    const sections = chart.sections.map((sec, i) => {
       const st = stats[i];
-      const acc = st && st.judged ? ` · ${Math.round((st.hits / st.judged) * 100)}%` : '';
-      list.append(h('div', { class: 'row' },
-        h('button', { style: 'flex:1', onclick: () => { seekTo(sec.start); closePopover(); } }, `${fmtTime(sec.start)}  ${sec.name}${acc}`),
-        h('button', { onclick: () => { practiceRange(sec.start, sec.end); closePopover(); } }, `⟲ ${t('practiceSection')}`),
-      ));
+      const acc = st && st.judged ? `${Math.round((st.hits / st.judged) * 100)}%` : '';
+      const inLoop = loop.a !== null && loop.b !== null && Math.abs(loop.b - sec.end) < 0.01;
+      return h('button', { class: `sec${inLoop ? ' active' : ''}`, onclick: () => { practiceRange(sec.start, sec.end); renderPause(); } },
+        h('b', null, sec.name), h('span', null, `${fmtTime(sec.start)} ${acc}`));
     });
-    popoverHost.append(list);
-  };
+    const left = h('div', { class: 'pause-left' },
+      h('div', { class: 'ptitle' }, t('paused')),
+      h('button', { class: 'big primary', onclick: () => void resume() }, `▶ ${t('resume')}`),
+      h('button', { class: 'big', onclick: () => { restart(); renderPause(); } }, `⏮ ${t('restart')}`),
+      h('button', { class: 'big', onclick: () => chart && navigate({ name: 'tuner', tuning: chart.info.tuning, capo: chart.info.capo, isBass: chart.isBass, centOffset: chart.info.centOffset, back: { name: 'player', song, arrangementId: arr.id } }) }, `🎸 ${t('tuner')}`),
+      h('button', { class: 'big', onclick: () => navigate({ name: 'input', back: { name: 'player', song, arrangementId: arr.id } }) }, `🎤 ${t('input')}`),
+      h('button', { class: 'big', onclick: () => navigate({ name: 'library' }) }, `‹ ${t('toLibrary')}`),
+    );
+    const rate = Math.round((player.playbackRate ?? 1) * 100);
+    const right = h('div', { class: 'pause-right' },
+      h('div', { class: 'prow seekrow' }, pauseTime, pauseSeek,
+        chip('A', loop.a !== null, () => setLoopPoint('a')),
+        chip('B', loop.b !== null, () => setLoopPoint('b')),
+        loop.a !== null || loop.b !== null ? chip('✕ A-B', false, clearLoop) : null),
+      h('div', { class: 'plabel' }, t('speed')),
+      h('div', { class: 'prow' },
+        ...SPEEDS.map((v) => chip(`${v}%`, rate === v, () => setRate(v / 100))),
+        select(Array.from({ length: 16 }, (_, i) => 25 + i * 5).map((v) => [String(v), `${v}%`] as [string, string]), String(rate), (v) => setRate(Number(v) / 100))),
+      h('div', { class: 'plabel' }, t('arrangement')),
+      h('div', { class: 'prow' }, ...song.arrangements.map((a) => chip(`${a.name}${a.bonus ? ' ★' : ''}`, a.id === arr.id, () => void switchArrangement(a.id)))),
+      h('div', { class: 'plabel' }, `${t('difficulty')} ${difficulty}%`),
+      h('div', { class: 'prow' }, ...[100, 75, 50, 25, 0].map((v) => chip(v === 100 ? '100% (Master)' : `${v}%`, difficulty === v, () => void setDifficulty(v)))),
+      h('div', { class: 'plabel' }, t('view')),
+      h('div', { class: 'prow' },
+        ...(['hybrid', 'highway', 'tab'] as ViewMode[]).map((m) => chip(t(m), s.viewMode === m, () => setView(m))),
+        toggle(t('invertStrings'), s.invertStrings, (v) => { settings.update({ invertStrings: v }); highway?.setInvert(v); })),
+      h('div', { class: 'plabel' }, t('sections')),
+      h('div', { class: 'secgrid' }, ...sections),
+      h('div', { class: 'prow' }, chip(`⚙ ${t('moreSettings')}`, showMore, () => { showMore = !showMore; renderPause(); })),
+      showMore ? moreSettings() : null,
+    );
+    pauseHost.append(h('div', { class: 'pause-card' }, left, right));
+  }
 
-  const practiceRange = (a: number, b: number) => {
-    loop.a = Math.max(0, a - 0.5);
-    loop.b = b;
-    renderLoop();
-    seekTo(loop.a);
-  };
-
-  const openOptions = () => {
-    if (popoverHost.firstChild) return closePopover();
+  const moreSettings = () => {
     const s = settings.get();
     const mode = s.inputMode;
     const p = settings.profile();
-    const card = h('div', { class: 'card popover col' },
+    return h('div', { class: 'card col' },
       toggle(t('countIn'), s.countIn, (v) => settings.update({ countIn: v })),
       toggle(t('metronome'), s.metronome, (v) => settings.update({ metronome: v })),
       slider(t('metronome'), 0, 1, 0.05, s.metronomeVolume, (v) => settings.update({ metronomeVolume: v }), (v) => `${Math.round(v * 100)}%`),
-      toggle(t('judge'), s.judgeEnabled, (v) => settings.update({ judgeEnabled: v })),
+      toggle(t('judge'), s.judgeEnabled, (v) => { settings.update({ judgeEnabled: v }); lastHudKey = ''; updateHud(); }),
       toggle(t('chordJudge'), s.chordJudge, (v) => {
         settings.update({ chordJudge: v });
         judge?.setConfig({ chordJudge: v });
         configureInput();
       }),
       toggle(t('autoPause'), s.autoPause, (v) => settings.update({ autoPause: v })),
-      slider(t('volume'), 0, 1, 0.05, s.songVolume, (v) => {
-        settings.update({ songVolume: v });
-        player?.setVolume(v);
-      }, (v) => `${Math.round(v * 100)}%`),
-      slider(t('noteSpeed'), 0.5, 2, 0.1, s.noteSpeed, (v) => {
-        settings.update({ noteSpeed: v });
-        if (highway) highway.opts.noteSpeed = v;
-      }, (v) => `${v.toFixed(1)}x`),
-      slider(t('tabZoom'), 0.5, 2.5, 0.1, s.tabZoom, (v) => {
-        settings.update({ tabZoom: v });
-        if (tab) tab.opts.zoom = v;
-      }, (v) => `${v.toFixed(1)}x`),
-      toggle(t('tabPaged'), s.tabPaged, (v) => {
-        settings.update({ tabPaged: v });
-        if (tab) tab.opts.paged = v;
-        applyLayout();
-      }),
-      p && mode !== 'none'
-        ? slider(t('inputOffset'), -100, 400, 5, p.inputOffsetMs, (v) => settings.updateProfile(mode, { inputOffsetMs: v }), (v) => `${v}`)
-        : null,
+      slider(t('volume'), 0, 1, 0.05, s.songVolume, (v) => { settings.update({ songVolume: v }); player?.setVolume(v); }, (v) => `${Math.round(v * 100)}%`),
+      slider(t('noteSpeed'), 0.5, 2, 0.1, s.noteSpeed, (v) => { settings.update({ noteSpeed: v }); if (highway) highway.opts.noteSpeed = v; }, (v) => `${v.toFixed(1)}x`),
+      slider(t('tabZoom'), 0.5, 2.5, 0.1, s.tabZoom, (v) => { settings.update({ tabZoom: v }); if (tab) tab.opts.zoom = v; }, (v) => `${v.toFixed(1)}x`),
+      toggle(t('tabPaged'), s.tabPaged, (v) => { settings.update({ tabPaged: v }); if (tab) tab.opts.paged = v; }),
+      p && mode !== 'none' ? slider(t('inputOffset'), -100, 400, 5, p.inputOffsetMs, (v) => settings.updateProfile(mode, { inputOffsetMs: v }), (v) => `${v}`) : null,
       slider(t('outputOffset'), -200, 400, 5, s.outputOffsetMs, (v) => settings.update({ outputOffsetMs: v }), (v) => `${v}`),
       slider(t('visualOffset'), -200, 200, 5, s.visualOffsetMs, (v) => settings.update({ visualOffsetMs: v }), (v) => `${v}`),
-      h('button', { onclick: () => navigate({ name: 'input', back: { name: 'player', song, arrangementId: arr.id } }) }, `🎤 ${t('input')} / ${t('calibrate')}`),
+      h('button', { onclick: () => toggleFullscreen() }, '⛶ Fullscreen'),
     );
-    popoverHost.append(card);
   };
 
   const toggleFullscreen = () => {
@@ -424,32 +439,52 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     else (el.requestFullscreen ?? el.webkitRequestFullscreen)?.call(el);
   };
 
-  // ---------- render loop ----------
+  // ---------- HUD ----------
   let lastHudKey = '';
   function updateHud(): void {
     if (!score) return;
     const st = score.stats;
-    const key = `${st.hit}|${st.miss}|${st.early}|${st.late}|${st.partial}|${st.unjudged}|${st.combo}`;
+    const judging = settings.get().judgeEnabled && settings.get().inputMode !== 'none';
+    const key = `${judging}|${st.hit}|${st.miss}|${st.early}|${st.late}|${st.partial}|${st.unjudged}|${st.combo}`;
     if (key === lastHudKey) return;
     lastHudKey = key;
-    const judging = settings.get().judgeEnabled && settings.get().inputMode !== 'none';
-    hud.style.display = judging ? '' : 'none';
+    hudTr.style.display = judging ? '' : 'none';
     hudAcc.textContent = `${Math.round(accuracy(st) * 100)}%`;
-    hudCombo.textContent = st.combo > 1 ? `${st.combo} ${t('combo')}` : '';
-    hudCounts.textContent = `${t('hit')} ${st.hit}  ${t('early')} ${st.early}  ${t('late')} ${st.late}  ${t('miss')} ${st.miss}  ${t('unjudged')} ${st.unjudged}`;
+    hudStreak.textContent = st.combo > 1 ? `${st.combo} ${t('streak')}` : '';
+    hudStreak.classList.remove('pop');
+    void hudStreak.offsetWidth;
+    if (st.combo > 1 && st.combo % 10 === 0) hudStreak.classList.add('pop');
+    hudCounts.textContent = `${t('hit')} ${st.hit + st.early + st.late} · ${t('miss')} ${st.miss}${st.unjudged ? ` · ${t('unjudged')} ${st.unjudged}` : ''}`;
   }
+
+  let bannerTimer = 0;
+  const updateSection = (now: number) => {
+    if (!chart) return;
+    const i = Math.max(-1, lowerBoundBy(chart.sections, now + 0.001, (s) => s.start) - 1);
+    if (i === currentSection) return;
+    currentSection = i;
+    const name = i >= 0 ? chart.sections[i].name : '';
+    sectionLabel.textContent = name ? name.toUpperCase() : '';
+    if (name && player?.playing) {
+      banner.textContent = name.toUpperCase();
+      banner.classList.remove('show');
+      void banner.offsetWidth;
+      banner.classList.add('show');
+      clearTimeout(bannerTimer);
+      bannerTimer = window.setTimeout(() => banner.classList.remove('show'), 1600);
+    }
+  };
 
   let lastDiagKey = '';
   const drawDiagrams = (now: number) => {
     if (!chart) return;
-    let cur = -1, next = -1;
+    let cur = -1;
     const hs = chart.handShapes;
     const hi = lowerBoundBy(hs, now + 0.05, (x) => x.start);
     const active = hs[hi - 1] && hs[hi - 1].end > now ? hs[hi - 1] : null;
     if (active) cur = active.chordId;
     else {
-      const ei = lowerBound(chart.events, now + 0.05) - 1;
-      const e = chart.events[ei];
+      const e = chart.events[lowerBound(chart.events, now + 0.05) - 1];
       if (e?.isChord && now - e.time < 1.5) cur = e.chordId;
     }
     const nh = hs[hi];
@@ -461,7 +496,7 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
         break;
       }
     }
-    next = nh && (!ne || nh.start <= ne.time) ? nh.chordId : ne?.chordId ?? -1;
+    let next = nh && (!ne || nh.start <= ne.time) ? nh.chordId : ne?.chordId ?? -1;
     if (next === cur) next = -1;
     const key = `${cur}|${next}|${settings.get().lang}`;
     if (key === lastDiagKey) return;
@@ -481,7 +516,8 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     chordNow.textContent = cur >= 0 ? chordLabel(chart.chordTemplates[cur]?.name) : '';
   };
 
-  let lastSeekUi = 0;
+  // ---------- render loop ----------
+  let lastUi = 0;
   const frame = () => {
     raf = requestAnimationFrame(frame);
     if (!player || !chart) return;
@@ -497,14 +533,13 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
     if (s.viewMode !== 'tab') highway?.draw(disp);
     if (s.viewMode !== 'highway') tab?.draw(disp);
     drawDiagrams(disp);
+    updateSection(disp);
     const pnow = performance.now();
-    if (pnow - lastSeekUi > 150) {
-      lastSeekUi = pnow;
-      seek.value = String((now / player.duration) * 100);
-      timeLabel.textContent = `${fmtTime(now)} / ${fmtTime(player.duration)}`;
-      playBtn.textContent = player.playing ? '❚❚' : '▶';
+    if (pnow - lastUi > 100) {
+      lastUi = pnow;
+      progFill.style.width = `${(now / player.duration) * 100}%`;
     }
-    if (!player.playing && player.el.ended && !resultsShown && !loop.b) finish();
+    if (!player.playing && player.el.ended && !resultsShown && loop.b === null) void finish();
   };
 
   const finish = async () => {
@@ -524,8 +559,12 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
         practiceRange(a, b);
         score?.reset();
         resultsShown = false;
+        showPause();
       },
-      retry: () => restart(),
+      retry: () => {
+        restart();
+        void resume();
+      },
     });
   };
 
@@ -545,6 +584,8 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
       await player.ready();
       await loadChart(arr, difficulty);
       overlay.style.display = 'none';
+      loaded = true;
+      showPause();
       raf = requestAnimationFrame(frame);
     } catch (e) {
       overlay.textContent = `${t('error')}: ${(e as Error).message ?? e}`;
@@ -554,16 +595,21 @@ export function playerScreen(root: HTMLElement, song: SongRecord, arrangementId?
   void init();
 
   const onVis = () => {
-    if (document.hidden && player?.playing) player.pause();
+    if (document.hidden && player?.playing) {
+      player.pause();
+      showPause();
+    }
   };
   document.addEventListener('visibilitychange', onVis);
 
   return () => {
     disposed = true;
     cancelAnimationFrame(raf);
+    clearTimeout(bannerTimer);
     offFrame();
     monitor.destroy();
     ro.disconnect();
+    window.removeEventListener('keydown', onKey);
     document.removeEventListener('visibilitychange', onVis);
     wake.release();
     player?.destroy();

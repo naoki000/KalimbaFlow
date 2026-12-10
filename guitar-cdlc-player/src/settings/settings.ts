@@ -58,6 +58,8 @@ export interface Settings {
   monitorVolume: number;
   a4: number;
   leftHanded: boolean;
+  /** Highway: false = low string on top (looking down at the guitar); true = TAB order. */
+  invertStrings: boolean;
   onboarded: boolean;
 }
 
@@ -98,7 +100,7 @@ export function defaultSettings(): Settings {
     outputOffsetMs: 0,
     visualOffsetMs: 0,
     viewMode: 'hybrid',
-    highwaySplit: 0.55,
+    highwaySplit: 0.68,
     tabZoom: 1,
     tabPaged: false,
     noteSpeed: 1,
@@ -114,6 +116,7 @@ export function defaultSettings(): Settings {
     monitorVolume: 0.8,
     a4: 440,
     leftHanded: false,
+    invertStrings: false,
     onboarded: false,
   };
 }

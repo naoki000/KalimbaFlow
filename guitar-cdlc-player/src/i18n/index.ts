@@ -139,6 +139,13 @@ const en = {
   offline: 'Offline ready',
   updateAvailable: 'Update installed — reload to apply.',
   noWebAudio: 'This browser lacks required audio features.',
+  resume: 'Resume',
+  toLibrary: 'Library',
+  invertStrings: 'Invert strings (TAB order)',
+  moreSettings: 'More settings',
+  streak: 'streak',
+  paused: 'Paused',
+  tapToPause: 'Tap the screen to pause',
 } as const;
 
 type Dict = Record<keyof typeof en, string>;
@@ -282,6 +289,13 @@ const ja: Dict = {
   offline: 'オフライン対応済み',
   updateAvailable: '更新をインストールしました。再読み込みで反映されます。',
   noWebAudio: 'このブラウザは必要な音声機能に対応していません。',
+  resume: '再開',
+  toLibrary: 'ライブラリ',
+  invertStrings: '弦の上下を反転（TAB と同じ並び）',
+  moreSettings: '詳細設定',
+  streak: 'ストリーク',
+  paused: '一時停止中',
+  tapToPause: '画面タップで一時停止',
 };
 
 export type TKey = keyof typeof en;
